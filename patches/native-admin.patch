@@ -1,0 +1,188 @@
+diff --git a/src/g_sv_cmds.c b/src/g_sv_cmds.c
+--- a/src/g_sv_cmds.c
++++ b/src/g_sv_cmds.c
+@@ -30,6 +30,7 @@
+ #include "cmd.h"
+ #include "qcommon_io.h"
+ #include "server.h"
++#include "uptown_admin.h"
+ #include "scr_vm.h"
+ #include "misc.h"
+ #include "cscr_stringlist.h"
+@@ -541,10 +542,16 @@
+ 
+     char *textptr = text;
+ 
+-    if (textptr[0] == 0x15)
+-        textptr++;
+-
+-    if (textptr[0] == '/' || textptr[0] == '$' || (textptr[0] == '!' && !g_disabledefcmdprefix->boolean))
++    while (*textptr == 0x15 || *textptr == 0x14 || *textptr == ' ' || *textptr == '\t')
++        ++textptr;
++
++    if (Uptown_Admin_Chat(ent->s.number, textptr))
++        return;
++
++    if (textptr[0] == '!' && g_disabledefcmdprefix->boolean)
++        return;
++
++    if (textptr[0] == '/' || textptr[0] == '$' || textptr[0] == '!')
+     { //Check for Command-Prefix
+         textptr++;
+         SV_ExecuteRemoteCmd(ent->s.number, textptr);
+@@ -621,6 +628,9 @@
+ */
+     if (text[0] != 0x15 && text[0] != 0x14 && !g_allowConsoleSay->boolean)
+         return;
++
++    if (mode == SAY_ALL)
++        Uptown_Admin_RecordChat(ent->s.number, name, textptr);
+ 
+     if (g_conrichsay && g_conrichsay->boolean) {
+         // echo the text to the console
+diff --git a/src/sv_main.c b/src/sv_main.c
+--- a/src/sv_main.c
++++ b/src/sv_main.c
+@@ -29,6 +29,7 @@
+ #include "cmd.h"
+ #include "msg.h"
+ #include "server.h"
++#include "uptown_admin.h"
+ #include "plugin_handler.h"
+ #include "net_game_conf.h"
+ #include "misc.h"
+@@ -3135,6 +3136,7 @@
+ void SV_TryLoadXAC();
+ 
+ void SV_Init(){
++    Uptown_Admin_Init();
+     SV_AddOperatorCommands();
+     SV_InitCvarsOnce();
+     SVC_RateLimitInit( );
+@@ -4205,6 +4207,7 @@
+     if(underattack)
+         NET_Clear();
+ 
++    Uptown_Admin_Frame();
+     SV_PreFrame( );
+ 
+     // run the game simulation in chunks
+diff --git a/src/sv_client.c b/src/sv_client.c
+--- a/src/sv_client.c
++++ b/src/sv_client.c
+@@ -28,6 +28,7 @@
+ #include "huffman.h"
+ #include "msg.h"
+ #include "server.h"
++#include "uptown_admin.h"
+ #include "net_game_conf.h"
+ #include "misc.h"
+ #include "g_sv_shared.h"
+@@ -426,6 +427,7 @@
+ 	// this is the only place a client_t is ever initialized)
+ 
+   clientNum = newcl - svs.clients;
++  Uptown_Admin_NewSession(clientNum);
+ 
+   denied[0] = '\0';
+ 
+@@ -1750,7 +1752,7 @@
+ 
+ 	if(banrejectmsg[0] || SV_PlayerIsBanned(client->playerid, client->steamid, &client->netchan.remoteAddress, client->name, banrejectmsg, sizeof(banrejectmsg)))
+ 	{
+-		SV_DropClient(client, banrejectmsg);
++		SV_DropClientNoNotify(client, banrejectmsg);
+ 		return;
+ 	}
+ 
+diff --git a/src/sv_banlist.c b/src/sv_banlist.c
+--- a/src/sv_banlist.c
++++ b/src/sv_banlist.c
+@@ -29,6 +29,7 @@
+ #include "sys_net.h"
+ #include "sys_main.h"
+ #include "server.h"
++#include "uptown_admin.h"
+ #include "cmd.h"
+ #include "plugin_handler.h"
+ 
+@@ -190,6 +191,10 @@
+   }else{
+     Com_Memset(&baninfo.adr, 0, sizeof(baninfo.adr));
+   }
++  if (Uptown_Admin_IsBanned(playerid, steamid)) {
++    Q_strncpyz(message, "Uptown server ban is active", len);
++    return message;
++  }
+ //  return SV_PlayerIsBannedInInternalList(&baninfo, message, len);
+   message[0] = 0;
+ 
+diff --git a/src/sv_cmds.c b/src/sv_cmds.c
+--- a/src/sv_cmds.c
++++ b/src/sv_cmds.c
+@@ -1069,7 +1069,7 @@
+     Com_sprintf(dropmsg, sizeof(dropmsg), "You have been permanently banned on this server\nYour ID is: %s    Banning admin id is: %s\nReason for this ban:\n%s",
+ 				psti, ssti, banreason);
+ 
+-		SV_DropClient(cl.cl, dropmsg);
++		SV_DropClientNoNotify(cl.cl, dropmsg);
+ 
+ 
+ 	}else{
+@@ -1239,7 +1239,7 @@
+ 		Com_sprintf(dropmsg, sizeof(dropmsg), "You have been temporarily banned from this server\nYour ban will expire on: %s UTC\nYour id is: %s    Banning admin ID: %s\nReason for this ban:\n%s",
+ 				endtime, psti, ssti, banreason);
+ 
+-		SV_DropClient(cl.cl, dropmsg);
++		SV_DropClientNoNotify(cl.cl, dropmsg);
+ 	}else{
+ 
+     SV_SApiSteamIDToString(cl.steamid, psti, sizeof(psti));
+@@ -1332,7 +1332,7 @@
+ 				Com_Printf(CON_CHANNEL_DONT_FILTER, "Player kicked: %s ^7id: %s\nReason: %s\n", c->name, psti, kickreason);
+ 				SV_PrintAdministrativeLog( "kicked player: %s^7 id: %s with the following reason: %s", c->name, psti, kickreason);
+ 
+-				SV_DropClient(c, dropmsg);
++				SV_DropClientNoNotify(c, dropmsg);
+ 			}
+ 
+ 		}
+@@ -1357,7 +1357,7 @@
+ 		Com_Printf(CON_CHANNEL_DONT_FILTER, "Player kicked: %s ^7id: %s\nReason: %s\n", cl.cl->name, psti, kickreason);
+ 		SV_PrintAdministrativeLog( "kicked player: %s^7 id: %s with the following reason: %s", cl.cl->name, psti, kickreason);
+ 
+-		SV_DropClient(cl.cl, dropmsg);
++		SV_DropClientNoNotify(cl.cl, dropmsg);
+ 	}
+ }
+ 
+diff --git a/src/scr_vm_functions.c b/src/scr_vm_functions.c
+--- a/src/scr_vm_functions.c
++++ b/src/scr_vm_functions.c
+@@ -2122,15 +2122,14 @@
+     cl = &svs.clients[clnum];
+ 
+     if (paramCount == 2)
+-        SV_DropClient(cl, reason);
++        SV_DropClientNoNotify(cl, reason);
+     else
+-        SV_DropClient(cl, "Player kicked by scriptadmin\n");
++        SV_DropClientNoNotify(cl, "Player kicked by scriptadmin\n");
+ }
+ 
+ void GScr_BanClient()
+ {
+     client_t *cl;
+-    baninfo_t baninfo;
+ 
+     if (Scr_GetNumParam() != 1)
+         Scr_Error("Usage: ban(<clientid>)\n");
+@@ -2146,7 +2145,7 @@
+         return;
+     }
+     SV_AddBanForClient(cl, -1, "Banned by scriptadmin\n");
+-    SV_DropClient(cl, baninfo.message);
++    SV_DropClientNoNotify(cl, "Banned by scriptadmin");
+ }
+ 
+ void PlayerCmd_spawn(scr_entref_t arg)

@@ -1,0 +1,33 @@
+diff --git a/src/scr_vm_main.c b/src/scr_vm_main.c
+--- a/src/scr_vm_main.c
++++ b/src/scr_vm_main.c
+@@ -24,6 +24,7 @@
+ #include "q_shared.h"
+ #include "scr_vm.h"
+ #include "scr_vm_functions.h"
++#include "uptown_pg_gsc.h"
+ #include "qcommon_io.h"
+ #include "cvar.h"
+ #include "cmd.h"
+@@ -51,6 +52,7 @@ void __cdecl GScr_AddFieldsForEntity();
+ 
+ void Scr_AddStockFunctions()
+ {
++	Uptown_PG_Register();
+ 	Scr_AddFunction("createprintchannel", GScr_CreatePrintChannel, 1 );
+ 	Scr_AddFunction("setprintchannel", GScr_printChannelSet, 1 );
+ 	Scr_AddFunction("print", print, 0 );
+diff --git a/makefile b/makefile
+--- a/makefile
++++ b/makefile
+@@ -146,7 +146,9 @@ endif
+ # Source files lists.
+ TARGET=$(addprefix $(BIN_DIR)/,$(TARGETNAME)$(BIN_EXT))
+ ASM_SOURCES=$(wildcard $(SRC_DIR)/asmsource/*.asm)
+-C_SOURCES=$(wildcard $(SRC_DIR)/*.c)
++# Explicit native overlay inputs (excluded from the wildcard to avoid duplicates).
++PG_SOURCES=$(SRC_DIR)/uptown_pg_transport.c $(SRC_DIR)/uptown_pg_gsc.c
++C_SOURCES=$(filter-out $(PG_SOURCES),$(wildcard $(SRC_DIR)/*.c)) $(PG_SOURCES)
+ CPP_SOURCES=$(wildcard $(SRC_DIR)/*.cpp)
+ ZLIB_SOURCES=$(wildcard $(ZLIB_DIR)/*.c)
+ ASSETS_SOURCES=$(wildcard $(ASSETS_DIR)/*.c)

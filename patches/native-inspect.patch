@@ -1,0 +1,11 @@
+diff --git a/src/scr_vm_main.c b/src/scr_vm_main.c
+--- a/src/scr_vm_main.c
++++ b/src/scr_vm_main.c
+@@ -21,2 +21,3 @@
+ 
++#include "uptown_inspect.h"
+ #include "q_shared.h"
+@@ -307,2 +308,3 @@
+ {
++    Uptown_Inspect_Register();
+ 

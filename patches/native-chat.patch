@@ -1,0 +1,36 @@
+diff --git a/src/scr_vm_main.c b/src/scr_vm_main.c
+--- a/src/scr_vm_main.c
++++ b/src/scr_vm_main.c
+@@ -752,7 +752,8 @@
+     g_scr_data.gametype.playerlaststand = GScr_LoadScriptAndLabel("maps/mp/gametypes/_callbacksetup", "CodeCallback_PlayerLastStand", 1);
+ 
+     /**************** Additional *************************/
+-    script_CallBacks_new[SCR_CB_SCRIPTCOMMAND] = GScr_LoadScriptAndLabel("maps/mp/gametypes/_callbacksetup", "CodeCallback_ScriptCommand", 0);
++    script_CallBacks_new[SCR_CB_SCRIPTCOMMAND] = GScr_LoadScriptAndLabel("maps/mp/gametypes/_callbacksetup", "CodeCallback_ScriptCommand", 0);
++    script_CallBacks_new[SCR_CB_SAY] = GScr_LoadScriptAndLabel("maps/mp/gametypes/_callbacksetup", "CodeCallback_ChatDelivered", 0);
+ }
+ 
+ 
+diff --git a/src/g_sv_cmds.c b/src/g_sv_cmds.c
+--- a/src/g_sv_cmds.c
++++ b/src/g_sv_cmds.c
+@@ -32,7 +32,8 @@
+ #include "server.h"
+ #include "scr_vm.h"
+ #include "misc.h"
+-#include "cscr_stringlist.h"
++#include "cscr_stringlist.h"
++#include "uptown_chat.h"
+ 
+ 
+ #include <string.h>
+@@ -463,6 +464,9 @@
+     {
+         return;
+     }
++    if (Uptown_Chat_Deliver(other, ent->s.number, mode, ent->client->sess.sessionState != SESS_STATE_PLAYING, name, message))
++        return;
++
+     if (ent->client->sess.cs.team == TEAM_FREE || ent->client->sess.cs.team == TEAM_SPECTATOR)
+     {
+         teamcolor = "";

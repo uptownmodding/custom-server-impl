@@ -1,0 +1,12 @@
+/.cache/
+/build/
+/bin/
+/logs/
+/build.json
+/uptown-cod4x-source.zip
+__pycache__/
+*.py[cod]
+*.log
+*.private.json
+.env
+.env.*
