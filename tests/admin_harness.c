@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <windows.h>
+#include "uptown_platform.h"
+#ifdef _WIN32
 #include <bcrypt.h>
+#else
+#include <strings.h>
+#include <sys/random.h>
+#endif
 
 #include "q_shared.h"
 #include "server.h"
@@ -79,14 +82,22 @@ char *Q_CleanStr(char *text)
 
 int Q_stricmp(const char *left, const char *right)
 {
+#ifdef _WIN32
     return _stricmp(left, right);
+#else
+    return strcasecmp(left, right);
+#endif
 }
 
 const char *Q_stristr(const char *text, const char *query)
 {
     size_t length = strlen(query);
     for (; *text; ++text)
+#ifdef _WIN32
         if (!_strnicmp(text, query, length))
+#else
+        if (!strncasecmp(text, query, length))
+#endif
             return text;
     return NULL;
 }
@@ -169,7 +180,11 @@ void Cbuf_AddText(const char *text)
 
 qboolean Sys_RandomBytes(byte *out, int size)
 {
+#ifdef _WIN32
     return BCryptGenRandom(NULL, out, size, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+    return getrandom(out, size, 0) == size;
+#endif
 }
 
 int Auth_GetClPowerBySteamID(uint64_t steamid)
@@ -466,7 +481,11 @@ int main(int argc, char **argv)
     fflush(stdout);
     for (;;) {
         Uptown_Admin_Frame();
+#ifdef _WIN32
         Sleep(5);
+#else
+        usleep(5000);
+#endif
     }
 }
 

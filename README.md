@@ -1,11 +1,34 @@
 # Uptown CoD4X native server
 
-This is a **32-bit Windows executable overlay**, based on the complete APX
+This is a **32-bit x86 Windows and Linux executable overlay**, based on the APX
 pool-patched CoD4x source at upstream revision
 `ddd65fce1a1093017bad2dbb6840d75d11c0d56f`. No libpq is linked into the game.
 The authenticated loopback HTTP service owns PostgreSQL/psycopg connections,
 authorization, validation, transactions and event-id deduplication.
 The native server also owns [Uptown moderation](https://github.com/uptownmodding/deathrun/tree/main/admin).
+
+## Build on Linux
+
+On Debian or Ubuntu amd64, install the 32-bit toolchain and build with the
+included source archive.
+
+```bash
+sudo apt install build-essential g++-multilib nasm git python3
+./build-server.sh --test
+```
+
+The Linux executable is `bin/uptown_cod4x_dedrun`. It needs a kernel with
+x86 32-bit support and the 32-bit glibc and C++ runtimes. Use `--build-dir`
+for the prepared source and objects, `--output-dir` to publish elsewhere,
+and `--prepare-only` to inspect the patched source without compiling.
+The native PostgreSQL transport and moderation bridge use the same
+loopback protocols as Windows. Linux opens its local absolute journal
+path exclusively and retains the existing 247-byte record format.
+Deploy new Linux binaries through the build script. The stock binary
+updater is disabled for the Linux custom build.
+
+Use [the Deathrun Linux launcher](https://github.com/uptownmodding/deathrun#start-a-linux-server)
+to run the game with its backend and optional gRPC service.
 
 ## Build (PowerShell 5.1 or newer)
 

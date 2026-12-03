@@ -1,7 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <windows.h>
+#include "uptown_journal.h"
 
 #include "q_shared.h"
 #include "server.h"
@@ -44,6 +42,7 @@ typedef enum {
 typedef enum { CHAT = 1, GRPC } action_source_t;
 typedef enum { GOLD_UNKNOWN, GOLD_PENDING, GOLD_COMMITTED, GOLD_REJECTED, GOLD_UNCONFIRMED } gold_state_t;
 
+#pragma pack(push, 1)
 typedef struct {
     uint64_t actor, playerid, steamid, created, expires;
     uint32_t version, kind, source, slot, minutes;
@@ -51,6 +50,9 @@ typedef struct {
     char reference[TOKEN_SIZE + 1];
     char reason[MAX_REASON + 1];
 } admin_action_t;
+#pragma pack(pop)
+
+_Static_assert(sizeof(admin_action_t) == 247, "Moderation journal record size changed");
 
 typedef struct {
     unsigned int slot;
@@ -72,13 +74,13 @@ static qboolean gold_notice_pending;
 static int gold_snapshot_bit;
 static qboolean rotation_restored;
 static char sessions[MAX_CLIENTS][TOKEN_SIZE + 1];
-static DWORD last_public_command[MAX_CLIENTS];
-static DWORD next_mute_notice[MAX_CLIENTS];
+static uint32_t last_public_command[MAX_CLIENTS];
+static uint32_t next_mute_notice[MAX_CLIENTS];
 static char bridge_token[129];
-static HANDLE journal = INVALID_HANDLE_VALUE;
-static SOCKET listener = INVALID_SOCKET, peer = INVALID_SOCKET;
+static uptown_file_t journal = UPTOWN_INVALID_FILE;
+static uptown_socket_t listener = UPTOWN_INVALID_SOCKET, peer = UPTOWN_INVALID_SOCKET;
 static qboolean writable;
-static DWORD peer_started;
+static uint32_t peer_started;
 static char request[REQUEST_SIZE], response[RESPONSE_SIZE];
 static size_t received, response_length, sent;
 
@@ -261,7 +263,7 @@ static unsigned int active_warnings(uint64_t playerid, uint64_t steamid, uint64_
 qboolean Uptown_Admin_IsBanned(uint64_t playerid, uint64_t steamid)
 {
     const admin_action_t *a;
-    if (journal == INVALID_HANDLE_VALUE || (!playerid && !steamid))
+    if (journal == UPTOWN_INVALID_FILE || (!playerid && !steamid))
         return qfalse;
     a = latest_ban(playerid, steamid);
     return a && ban_expires(a) > (uint64_t)time(NULL);
@@ -274,7 +276,7 @@ void Uptown_Admin_NewSession(int slot)
     sessions[slot][0] = '\0';
     last_public_command[slot] = 0;
     next_mute_notice[slot] = 0;
-    if (journal != INVALID_HANDLE_VALUE)
+    if (journal != UPTOWN_INVALID_FILE)
         make_id(sessions[slot]);
 }
 
@@ -289,10 +291,9 @@ static client_t *live_player(unsigned int slot)
 
 static qboolean append_action(const admin_action_t *action)
 {
-    DWORD written = 0;
     if (!writable || action_count == MAX_ACTIONS)
         return qfalse;
-    if (!WriteFile(journal, action, sizeof(*action), &written, NULL) || written != sizeof(*action)) {
+    if (!uptown_write_journal(journal, action, sizeof(*action))) {
         writable = qfalse;
         Com_Printf(CON_CHANNEL_SERVER, "Uptown admin journal write failed. Mutations disabled.\n");
         return qfalse;
@@ -615,7 +616,7 @@ static void wire_text(char *out, size_t size, const char *text)
 void Uptown_Admin_RecordChat(int slot, const char *name, const char *text)
 {
     chat_event_t *event;
-    if (listener == INVALID_SOCKET)
+    if (listener == UPTOWN_INVALID_SOCKET)
         return;
     while (*text == 0x14 || *text == 0x15)
         ++text;
@@ -929,7 +930,7 @@ static qboolean read_command(int slot, uint64_t actor, const char *command, char
     const char *query;
     if (!Q_stricmp(command, "help") || !Q_stricmp(command, "rules") || !Q_stricmp(command, "admins") ||
         !Q_stricmp(command, "nextmap") || !Q_stricmp(command, "players") || !Q_stricmp(command, "list")) {
-        DWORD now = GetTickCount();
+        uint32_t now = uptown_ticks();
         if (last_public_command[slot] && now - last_public_command[slot] < 1000)
             return qtrue;
         last_public_command[slot] = now;
@@ -1017,7 +1018,7 @@ static qboolean chat_command(int slot, const char *text)
     const admin_chat_command_t *matched = NULL;
     const char *error;
 
-    if (journal == INVALID_HANDLE_VALUE || *text != '!' || slot < 0 || slot >= MAX_CLIENTS)
+    if (journal == UPTOWN_INVALID_FILE || *text != '!' || slot < 0 || slot >= MAX_CLIENTS)
         return qfalse;
     Q_strncpyz(input, text + 1, sizeof(input));
     cursor = input;
@@ -1149,11 +1150,11 @@ qboolean Uptown_Admin_Chat(int slot, const char *text)
     const client_t *client;
     const admin_action_t *mute;
     uint64_t now;
-    DWORD tick;
+    uint32_t tick;
 
     if (chat_command(slot, text))
         return qtrue;
-    if (journal == INVALID_HANDLE_VALUE || !*text || slot < 0 || slot >= MAX_CLIENTS)
+    if (journal == UPTOWN_INVALID_FILE || !*text || slot < 0 || slot >= MAX_CLIENTS)
         return qfalse;
     client = live_player((unsigned int)slot);
     if (!client)
@@ -1162,7 +1163,7 @@ qboolean Uptown_Admin_Chat(int slot, const char *text)
     mute = active_mute(client->playerid, client->steamid, now);
     if (!mute)
         return qfalse;
-    tick = GetTickCount();
+    tick = uptown_ticks();
     if (!next_mute_notice[slot] || (int32_t)(tick - next_mute_notice[slot]) >= 0) {
         next_mute_notice[slot] = tick + 5000;
         reply(slot, "Chat is muted for another %" PRIu64 " minute(s).", (mute->expires - now + 59) / 60);
@@ -1743,17 +1744,16 @@ invalid:
 
 static void close_peer(void)
 {
-    closesocket(peer);
-    peer = INVALID_SOCKET;
+    uptown_close_socket(peer);
+    peer = UPTOWN_INVALID_SOCKET;
     received = response_length = sent = 0;
 }
 
 void Uptown_Admin_Frame(void)
 {
     int count;
-    u_long nonblocking = 1;
     char *end;
-    if (journal != INVALID_HANDLE_VALUE && !rotation_restored && Uptown_Control_Available()) {
+    if (journal != UPTOWN_INVALID_FILE && !rotation_restored && Uptown_Control_Available()) {
         unsigned int i;
         rotation_restored = qtrue;
         for (i = action_count; i > 0; --i) {
@@ -1768,26 +1768,26 @@ void Uptown_Admin_Frame(void)
     }
     Uptown_Control_Frame();
     gold_frame();
-    if (listener == INVALID_SOCKET)
+    if (listener == UPTOWN_INVALID_SOCKET)
         return;
-    if (peer == INVALID_SOCKET) {
+    if (peer == UPTOWN_INVALID_SOCKET) {
         peer = accept(listener, NULL, NULL);
-        if (peer == INVALID_SOCKET)
+        if (peer == UPTOWN_INVALID_SOCKET)
             return;
-        if (ioctlsocket(peer, FIONBIO, &nonblocking)) {
+        if (!uptown_nonblocking(peer)) {
             close_peer();
             return;
         }
-        peer_started = GetTickCount();
+        peer_started = uptown_ticks();
     }
-    if (GetTickCount() - peer_started > 1000) {
+    if (uptown_ticks() - peer_started > 1000) {
         close_peer();
         return;
     }
     if (!response_length) {
         count = recv(peer, request + received, sizeof(request) - received - 1, 0);
         if (count <= 0) {
-            if (!count || WSAGetLastError() != WSAEWOULDBLOCK)
+            if (!count || !uptown_socket_retry())
                 close_peer();
             return;
         }
@@ -1805,26 +1805,23 @@ void Uptown_Admin_Frame(void)
         *end = '\0';
         dispatch();
     }
-    count = send(peer, response + sent, response_length - sent, 0);
+    count = send(peer, response + sent, response_length - sent, UPTOWN_SEND_FLAGS);
     if (count > 0)
         sent += count;
-    if (sent == response_length || !count || (count < 0 && WSAGetLastError() != WSAEWOULDBLOCK))
+    if (sent == response_length || !count || (count < 0 && !uptown_socket_retry()))
         close_peer();
 }
 
 static void open_journal(const char *path)
 {
-    LARGE_INTEGER size, valid_size;
-    DWORD bytes;
+    uint64_t size, valid_size;
     unsigned int i;
-    journal = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                          OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
-    if (journal == INVALID_HANDLE_VALUE || !GetFileSizeEx(journal, &size) ||
-        size.QuadPart > (LONGLONG)sizeof(actions))
+    journal = uptown_open_journal(path, &size);
+    if (journal == UPTOWN_INVALID_FILE || size > sizeof(actions))
         Com_Error(ERR_FATAL, "Cannot open Uptown moderation journal");
-    action_count = size.QuadPart / sizeof(actions[0]);
-    valid_size.QuadPart = (LONGLONG)action_count * sizeof(actions[0]);
-    if (!ReadFile(journal, actions, (DWORD)valid_size.QuadPart, &bytes, NULL) || bytes != valid_size.QuadPart)
+    action_count = size / sizeof(actions[0]);
+    valid_size = (uint64_t)action_count * sizeof(actions[0]);
+    if (!uptown_read_journal(journal, actions, (size_t)valid_size))
         Com_Error(ERR_FATAL, "Cannot read Uptown moderation journal");
     for (i = 0; i < action_count; ++i) {
         const admin_action_t *a = &actions[i];
@@ -1842,8 +1839,8 @@ static void open_journal(const char *path)
         if (!index_note_change(i + 1))
             Com_Error(ERR_FATAL, "Invalid staff note update in Uptown moderation journal");
     }
-    if (valid_size.QuadPart != size.QuadPart) {
-        if (!SetEndOfFile(journal))
+    if (valid_size != size) {
+        if (!uptown_truncate_journal(journal, valid_size))
             Com_Error(ERR_FATAL, "Cannot recover incomplete Uptown moderation action");
         Com_Printf(CON_CHANNEL_SERVER, "Recovered incomplete Uptown moderation journal tail.\n");
     }
@@ -1852,42 +1849,40 @@ static void open_journal(const char *path)
 
 void Uptown_Admin_Init(void)
 {
-    char path[MAX_PATH], port_text[8];
-    DWORD path_size, token_size, port_size;
+    const char *path, *token, *port_text;
+    size_t token_size;
     uint64_t port = 28970;
-    WSADATA winsock;
     struct sockaddr_in address = { 0 };
-    u_long nonblocking = 1;
-    BOOL exclusive = TRUE;
-    if (journal != INVALID_HANDLE_VALUE)
+    if (journal != UPTOWN_INVALID_FILE)
         return;
-    path_size = GetEnvironmentVariableA("UPTOWN_ADMIN_JOURNAL", path, sizeof(path));
-    if (!path_size)
+    path = getenv("UPTOWN_ADMIN_JOURNAL");
+    if (!path || !*path)
         return;
-    if (path_size >= sizeof(path) || path_size < 4 || path[1] != ':' || path[2] != '\\')
-        Com_Error(ERR_FATAL, "UPTOWN_ADMIN_JOURNAL requires a local absolute Windows file path");
+    if (strlen(path) >= UPTOWN_JOURNAL_PATH_SIZE || !uptown_absolute_path(path))
+        Com_Error(ERR_FATAL, "UPTOWN_ADMIN_JOURNAL requires an absolute local file path");
     open_journal(path);
 
-    token_size = GetEnvironmentVariableA("UPTOWN_ADMIN_BRIDGE_TOKEN", bridge_token, sizeof(bridge_token));
-    if (!token_size)
+    token = getenv("UPTOWN_ADMIN_BRIDGE_TOKEN");
+    if (!token || !*token)
         return;
+    token_size = strlen(token);
     if (token_size >= sizeof(bridge_token) || token_size < 32 ||
-        strspn(bridge_token, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != token_size)
+        strspn(token, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != token_size)
         Com_Error(ERR_FATAL, "Invalid Uptown admin bridge token");
-    port_size = GetEnvironmentVariableA("UPTOWN_ADMIN_BRIDGE_PORT", port_text, sizeof(port_text));
-    if (port_size && (port_size >= sizeof(port_text) || !decimal(port_text, &port) || !port || port > 65535))
+    Q_strncpyz(bridge_token, token, sizeof(bridge_token));
+    port_text = getenv("UPTOWN_ADMIN_BRIDGE_PORT");
+    if (port_text && *port_text && (!decimal(port_text, &port) || !port || port > 65535))
         Com_Error(ERR_FATAL, "Invalid Uptown admin bridge port");
     if (!make_id(event_stream))
         Com_Error(ERR_FATAL, "Cannot initialize Uptown admin event stream");
-    if (WSAStartup(MAKEWORD(2, 2), &winsock))
+    if (!uptown_net_init())
         Com_Error(ERR_FATAL, "Cannot initialize Uptown admin bridge");
     listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons((unsigned short)port);
-    if (listener == INVALID_SOCKET ||
-        setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&exclusive, sizeof(exclusive)) ||
-        ioctlsocket(listener, FIONBIO, &nonblocking) ||
+    if (listener == UPTOWN_INVALID_SOCKET || !uptown_exclusive_listener(listener) ||
+        !uptown_nonblocking(listener) ||
         bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 8))
         Com_Error(ERR_FATAL, "Cannot start Uptown admin loopback bridge");
     Com_Printf(CON_CHANNEL_SERVER, "Uptown admin bridge is listening on loopback.\n");

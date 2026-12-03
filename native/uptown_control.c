@@ -1,7 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <windows.h>
+#include "uptown_platform.h"
 
 #include "q_shared.h"
 #include "server.h"
@@ -24,7 +22,7 @@ typedef struct {
     char id[33];
     char map[MAX_QPATH];
     unsigned int kind, state;
-    DWORD started;
+    uint32_t started;
     int snapshot_bit;
 } transition_t;
 
@@ -189,7 +187,7 @@ void Uptown_Control_Queue(const char *id, unsigned int kind, const char *map)
     Q_strncpyz(pending->map, map, sizeof(pending->map));
     pending->kind = kind;
     pending->state = UPTOWN_TRANSITION_QUEUED;
-    pending->started = GetTickCount();
+    pending->started = uptown_ticks();
 }
 
 unsigned int Uptown_Control_Status(const char *id)
@@ -229,7 +227,7 @@ static void load_map(void)
         return;
     }
     pending->snapshot_bit = svs.snapFlagServerBit;
-    pending->started = GetTickCount();
+    pending->started = uptown_ticks();
     pending->state = UPTOWN_TRANSITION_LOADING;
     Cbuf_AddText(command);
 }
@@ -263,7 +261,7 @@ void Uptown_Control_Frame(void)
                 return;
             }
         }
-        if (GetTickCount() - pending->started >= DRAIN_TIMEOUT)
+        if (uptown_ticks() - pending->started >= DRAIN_TIMEOUT)
             finish(UPTOWN_TRANSITION_FAILED);
         return;
     }
@@ -271,7 +269,7 @@ void Uptown_Control_Frame(void)
         const char *map = sv_mapname && sv_mapname->string ? sv_mapname->string : "";
         finish(pending->kind != UPTOWN_CHANGE_MAP || !strcmp(map, pending->map) ?
                UPTOWN_TRANSITION_COMPLETE : UPTOWN_TRANSITION_FAILED);
-    } else if (GetTickCount() - pending->started >= LOAD_TIMEOUT) {
+    } else if (uptown_ticks() - pending->started >= LOAD_TIMEOUT) {
         finish(UPTOWN_TRANSITION_FAILED);
     }
 }

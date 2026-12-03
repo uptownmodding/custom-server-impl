@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
- * Bounded, engine-independent Windows HTTP transport. No engine HTTP globals,
+ * Bounded, engine-independent loopback HTTP transport. No engine HTTP globals,
  * DNS, callbacks, retries, or engine allocators are used on worker threads.
  */
+#include "uptown_platform.h"
 #ifndef _WIN32
-#error This transport targets the 32-bit Windows dedicated server.
+#include <poll.h>
+#include <pthread.h>
+#include <semaphore.h>
 #endif
-#include <winsock2.h>
-#include <windows.h>
-#include <ws2tcpip.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +21,7 @@
 enum { SLOT_FREE, SLOT_QUEUED, SLOT_RUNNING, SLOT_DONE };
 typedef struct {
     int id, state;
-    DWORD finished;
+    uint32_t finished;
     pg_config config;
     unsigned long address;
     size_t body_len;
@@ -30,12 +30,45 @@ typedef struct {
 } pg_slot;
 
 static struct {
+#ifdef _WIN32
     CRITICAL_SECTION lock;
     HANDLE ready;
+#else
+    pthread_mutex_t lock;
+    sem_t ready;
+#endif
     pg_slot *slots;
     unsigned int next_id;
     int initialized; /* Accessed exclusively by the engine thread. */
 } pg;
+
+static void wipe(void *data, size_t size)
+{
+    volatile unsigned char *cursor = data;
+    while (size--) *cursor++ = 0;
+}
+
+#ifdef _WIN32
+static void lock_queue(void) { EnterCriticalSection(&pg.lock); }
+static void unlock_queue(void) { LeaveCriticalSection(&pg.lock); }
+static int wait_for_job(void) { return WaitForSingleObject(pg.ready, 1000) == WAIT_OBJECT_0; }
+static int notify_worker(void) { return ReleaseSemaphore(pg.ready, 1, NULL) != 0; }
+#else
+static void lock_queue(void) { pthread_mutex_lock(&pg.lock); }
+static void unlock_queue(void) { pthread_mutex_unlock(&pg.lock); }
+static int wait_for_job(void)
+{
+    struct timespec deadline;
+    int result;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    ++deadline.tv_sec;
+    do {
+        result = sem_timedwait(&pg.ready, &deadline);
+    } while (result < 0 && errno == EINTR);
+    return result == 0;
+}
+static int notify_worker(void) { return sem_post(&pg.ready) == 0; }
+#endif
 
 static int ascii_digit(unsigned char c) { return c >= '0' && c <= '9'; }
 static int ascii_alpha(unsigned char c) {
@@ -104,42 +137,49 @@ static int encode(char *out, size_t *used, const char *value) {
     return 1;
 }
 
-static void collect(DWORD now) {
+static void collect(uint32_t now) {
     int i;
     for (i = 0; i < PG_QUEUE_CAP; ++i) {
         pg_slot *s = &pg.slots[i];
-        if (s->state == SLOT_DONE && (DWORD)(now - s->finished) >= PG_DONE_TTL_MS) {
-            SecureZeroMemory(s, sizeof(*s));
+        if (s->state == SLOT_DONE && now - s->finished >= PG_DONE_TTL_MS) {
+            wipe(s, sizeof(*s));
         }
     }
 }
 
-/* All socket operations are nonblocking. select uses the remaining TOTAL
- * deadline, so a peer cannot extend the five seconds by trickling bytes.
- * SO_SNDTIMEO/SO_RCVTIMEO are set as a second bound, not relied on for connect.
+/* All socket operations are nonblocking and share one total deadline.
+ * A peer cannot extend the five seconds by trickling bytes.
  */
-static int wait_socket(SOCKET fd, int writing, DWORD started) {
-    fd_set active, errors;
-    struct timeval timeout;
-    DWORD elapsed = (DWORD)(GetTickCount() - started), remaining;
-    int result;
+static int wait_socket(uptown_socket_t fd, int writing, uint32_t started) {
+    uint32_t elapsed = uptown_ticks() - started;
     if (elapsed >= PG_TIMEOUT_MS) return 0;
-    remaining = PG_TIMEOUT_MS - elapsed;
-    timeout.tv_sec = remaining / 1000;
-    timeout.tv_usec = (remaining % 1000) * 1000;
+#ifdef _WIN32
+    fd_set active, errors;
+    uint32_t remaining = PG_TIMEOUT_MS - elapsed;
+    struct timeval timeout = { remaining / 1000, (remaining % 1000) * 1000 };
+    int result;
     FD_ZERO(&active); FD_SET(fd, &active);
     FD_ZERO(&errors); FD_SET(fd, &errors);
     result = select(0, writing ? NULL : &active, writing ? &active : NULL,
                     &errors, &timeout);
     return result > 0 && !FD_ISSET(fd, &errors) && FD_ISSET(fd, &active);
+#else
+    struct pollfd activity = { fd, writing ? POLLOUT : POLLIN, 0 };
+    int result;
+    do {
+        result = poll(&activity, 1, (int)(PG_TIMEOUT_MS - elapsed));
+        elapsed = uptown_ticks() - started;
+    } while (result < 0 && errno == EINTR && elapsed < PG_TIMEOUT_MS);
+    return result > 0 && !(activity.revents & POLLNVAL);
+#endif
 }
 
-static int send_all(SOCKET fd, const char *data, size_t size, DWORD started) {
+static int send_all(uptown_socket_t fd, const char *data, size_t size, uint32_t started) {
     while (size) {
         int n;
         if (!wait_socket(fd, 1, started)) return 0;
-        n = send(fd, data, (int)size, 0);
-        if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
+        n = send(fd, data, (int)size, UPTOWN_SEND_FLAGS);
+        if (n < 0 && uptown_socket_retry()) continue;
         if (n <= 0) return 0;
         data += n;
         size -= n;
@@ -224,14 +264,14 @@ static int valid_lines(const char *body, size_t size) {
 }
 
 static void request(pg_slot *s) {
-    SOCKET fd = INVALID_SOCKET;
+    uptown_socket_t fd = UPTOWN_INVALID_SOCKET;
     struct sockaddr_in target;
-    u_long nonblocking = 1;
-    DWORD timeout = PG_TIMEOUT_MS, started = GetTickCount();
+    uint32_t started = uptown_ticks();
     char request_header[1024];
     char wire[PG_HEADER_CAP + PG_REPLY_CAP + 1];
     size_t used = 0, header_size = 0, body_size;
-    int length, status = 0, content_length = -1, socket_error, socket_error_len;
+    int length, status = 0, content_length = -1, socket_error;
+    uptown_socklen_t socket_error_len;
     const char *error = "ERR|transport";
     int n;
     length = snprintf(request_header, sizeof(request_header),
@@ -241,18 +281,14 @@ static void request(pg_slot *s) {
         s->config.host, s->config.port, s->config.token, (unsigned int)s->body_len);
     if (length <= 0 || (size_t)length >= sizeof(request_header)) goto done;
     fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd == INVALID_SOCKET) goto done;
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout)) ||
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout)) ||
-        ioctlsocket(fd, FIONBIO, &nonblocking)) goto done;
+    if (fd == UPTOWN_INVALID_SOCKET || !uptown_nonblocking(fd)) goto done;
     memset(&target, 0, sizeof(target));
     target.sin_family = AF_INET;
     target.sin_addr.s_addr = s->address;
     target.sin_port = htons((u_short)s->config.port);
     n = connect(fd, (struct sockaddr *)&target, sizeof(target));
-    if (n == SOCKET_ERROR) {
-        n = WSAGetLastError();
-        if (n != WSAEWOULDBLOCK && n != WSAEINPROGRESS) goto done;
+    if (n < 0) {
+        if (!uptown_connect_pending()) goto done;
         if (!wait_socket(fd, 1, started)) goto done;
         socket_error = 0; socket_error_len = sizeof(socket_error);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&socket_error, &socket_error_len) || socket_error)
@@ -268,8 +304,8 @@ static void request(pg_slot *s) {
         /* At the exact close-delimited body cap, probe one extra byte so an
          * oversized reply cannot be mistaken for a valid truncated response. */
         n = recv(fd, wire + used, (int)(capacity ? capacity : 1), 0);
-        if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) continue;
-        if (n == SOCKET_ERROR) goto done;
+        if (n < 0 && uptown_socket_retry()) continue;
+        if (n < 0) goto done;
         if (!n) {
             if (!header_size || (content_length >= 0 && used - header_size != (size_t)content_length)) {
                 error = "ERR|http_framing"; goto done;
@@ -304,50 +340,49 @@ static void request(pg_slot *s) {
     s->reply[body_size] = 0;
     error = NULL;
 done:
-    if (fd != INVALID_SOCKET) closesocket(fd);
+    if (fd != UPTOWN_INVALID_SOCKET) uptown_close_socket(fd);
     if (error) {
-        if ((DWORD)(GetTickCount() - started) >= PG_TIMEOUT_MS) error = "ERR|timeout";
+        if (uptown_ticks() - started >= PG_TIMEOUT_MS) error = "ERR|timeout";
         strcpy(s->reply, error);
     }
-    SecureZeroMemory(request_header, sizeof(request_header));
-    SecureZeroMemory(wire, sizeof(wire));
-    SecureZeroMemory(&s->config, sizeof(s->config));
-    SecureZeroMemory(s->body, sizeof(s->body));
+    wipe(request_header, sizeof(request_header));
+    wipe(wire, sizeof(wire));
+    wipe(&s->config, sizeof(s->config));
+    wipe(s->body, sizeof(s->body));
 }
 
+#ifdef _WIN32
 static DWORD WINAPI worker(void *unused) {
+#else
+static void *worker(void *unused) {
+#endif
     (void)unused;
     for (;;) {
         int i;
         pg_slot *s = NULL;
-        DWORD ready = WaitForSingleObject(pg.ready, 1000);
-        EnterCriticalSection(&pg.lock);
-        collect(GetTickCount());
-        if (ready == WAIT_OBJECT_0) {
+        int ready = wait_for_job();
+        lock_queue();
+        collect(uptown_ticks());
+        if (ready) {
             for (i = 0; i < PG_QUEUE_CAP; ++i)
                 if (pg.slots[i].state == SLOT_QUEUED &&
                     (!s || pg.slots[i].id < s->id)) s = &pg.slots[i];
             if (s) s->state = SLOT_RUNNING;
         }
-        LeaveCriticalSection(&pg.lock);
+        unlock_queue();
         if (!s) continue;
         request(s);
-        EnterCriticalSection(&pg.lock);
-        s->finished = GetTickCount();
+        lock_queue();
+        s->finished = uptown_ticks();
         s->state = SLOT_DONE;
-        LeaveCriticalSection(&pg.lock);
+        unlock_queue();
     }
     return 0;
 }
 
-static int initialize(void) {
-    WSADATA wsa;
+static int start_workers(void) {
     int i, workers = 0;
-    if (pg.initialized) return pg.initialized > 0;
-    pg.initialized = -1;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 0;
-    pg.slots = (pg_slot *)calloc(PG_QUEUE_CAP, sizeof(pg_slot));
-    if (!pg.slots) { WSACleanup(); return 0; }
+#ifdef _WIN32
     InitializeCriticalSection(&pg.lock);
     pg.ready = CreateSemaphore(NULL, 0, PG_QUEUE_CAP, NULL);
     if (pg.ready) {
@@ -359,8 +394,37 @@ static int initialize(void) {
     if (!workers) {
         if (pg.ready) CloseHandle(pg.ready);
         DeleteCriticalSection(&pg.lock);
+    }
+#else
+    if (pthread_mutex_init(&pg.lock, NULL)) return 0;
+    if (sem_init(&pg.ready, 0, 0)) {
+        pthread_mutex_destroy(&pg.lock);
+        return 0;
+    }
+    for (i = 0; i < PG_WORKERS; ++i) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, worker, NULL) == 0) {
+            ++workers;
+            pthread_detach(thread);
+        }
+    }
+    if (!workers) {
+        sem_destroy(&pg.ready);
+        pthread_mutex_destroy(&pg.lock);
+    }
+#endif
+    return workers > 0;
+}
+
+static int initialize(void) {
+    if (pg.initialized) return pg.initialized > 0;
+    pg.initialized = -1;
+    if (!uptown_net_init()) return 0;
+    pg.slots = calloc(PG_QUEUE_CAP, sizeof(pg_slot));
+    if (!pg.slots || !start_workers()) {
         free(pg.slots); pg.slots = NULL;
-        WSACleanup(); return 0;
+        uptown_net_cleanup();
+        return 0;
     }
     pg.next_id = 1;
     pg.initialized = 1;
@@ -380,8 +444,8 @@ int pg_transport_submit(const pg_config *config, const char *operation,
         !append(body, &size, "&event_id=") || !encode(body, &size, event_id) ||
         !append(body, &size, "&payload=") || !encode(body, &size, payload)) return 0;
     if (!initialize()) return 0;
-    EnterCriticalSection(&pg.lock);
-    collect(GetTickCount());
+    lock_queue();
+    collect(uptown_ticks());
     /* Exhaust handles instead of wrapping: a stale GSC integer can never alias
      * a newer request, including after the original result has expired. */
     if (pg.next_id <= INT_MAX) {
@@ -395,14 +459,14 @@ int pg_transport_submit(const pg_config *config, const char *operation,
             s->body_len = size;
             memcpy(s->body, body, size + 1);
             s->state = SLOT_QUEUED;
-            if (!ReleaseSemaphore(pg.ready, 1, NULL)) {
-                SecureZeroMemory(s, sizeof(*s)); id = 0;
+            if (!notify_worker()) {
+                wipe(s, sizeof(*s)); id = 0;
             }
             break;
         }
     }
-    LeaveCriticalSection(&pg.lock);
-    SecureZeroMemory(body, sizeof(body));
+    unlock_queue();
+    wipe(body, sizeof(body));
     return id;
 }
 
@@ -418,11 +482,11 @@ int pg_transport_status(int id) {
     pg_slot *s;
     int status = -1;
     if (pg.initialized <= 0) return -1;
-    EnterCriticalSection(&pg.lock);
-    collect(GetTickCount());
+    lock_queue();
+    collect(uptown_ticks());
     s = lookup(id);
     if (s) status = s->state == SLOT_DONE ? 1 : 0;
-    LeaveCriticalSection(&pg.lock);
+    unlock_queue();
     return status;
 }
 
@@ -431,21 +495,21 @@ int pg_transport_result(int id, char output[PG_REPLY_CAP + 1]) {
     int found = 0;
     output[0] = 0;
     if (pg.initialized <= 0) return 0;
-    EnterCriticalSection(&pg.lock);
-    collect(GetTickCount());
+    lock_queue();
+    collect(uptown_ticks());
     s = lookup(id);
     if (s && s->state == SLOT_DONE) {
         strcpy(output, s->reply);
-        SecureZeroMemory(s, sizeof(*s));
+        wipe(s, sizeof(*s));
         found = 1;
     }
-    LeaveCriticalSection(&pg.lock);
+    unlock_queue();
     return found;
 }
 
 int pg_transport_cancel(int id) {
     char ignored[PG_REPLY_CAP + 1];
     int result = pg_transport_result(id, ignored);
-    SecureZeroMemory(ignored, sizeof(ignored));
+    wipe(ignored, sizeof(ignored));
     return result;
 }
